@@ -1476,14 +1476,21 @@ class GrowGUI:
                 except (TypeError, ValueError):
                     pass
 
-                self.root.after(0, lambda: set_results(report))
-                self.root.after(0, lambda: self._on_analysis_done())
+                self.root.after(0, self._ui_callback(form, lambda: set_results(report)))
+                self.root.after(0, self._on_analysis_done)
             except Exception as e:
-                self.root.after(0, lambda: set_results(_friendly_ai_error(e)))
-                self.root.after(0, lambda: analyze_btn.config(state="normal", text="Analyze"))
+                self.root.after(0, self._ui_callback(form, lambda: set_results(_friendly_ai_error(e))))
+                self.root.after(0, self._on_analysis_done)
 
         def _on_analysis_done():
-            analyze_btn.config(state="normal", text="Analyze")
+            # The form may have been closed while the API call was in flight;
+            # the sidebar still needs refreshing either way.
+            if self.root.winfo_exists():
+                try:
+                    if analyze_btn.winfo_exists():
+                        analyze_btn.config(state="normal", text="Analyze")
+                except tk.TclError:
+                    pass
             self._refresh_sidebar_grows()
             self._refresh_sidebar_tl()
 
@@ -1491,6 +1498,28 @@ class GrowGUI:
 
         analyze_btn = ttk.Button(form, text="Analyze", style="Big.TButton", command=do_analyze)
         analyze_btn.pack(pady=6)
+
+    def _ui_callback(self, widget, fn):
+        """Run a queued UI callback only while its widget still exists.
+
+        API calls run on worker threads. If the user hits Back or switches
+        views before a call finishes, _clear_content() destroys the form; a
+        pending root.after() callback would then raise TclError.
+        """
+        def wrapped():
+            if not self.root.winfo_exists():
+                return
+            try:
+                if not widget.winfo_exists():
+                    return
+            except tk.TclError:
+                return
+            try:
+                fn()
+            except tk.TclError:
+                # Destroyed between the check and the update - ignore.
+                pass
+        return wrapped
 
     # ----------------------------------------------------------- Sidebar
     def _on_sidebar_grow_select(self, event):
