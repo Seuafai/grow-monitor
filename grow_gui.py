@@ -80,6 +80,9 @@ def _friendly_ai_error(e):
     return f"Error: {s}"
 
 DEFAULT_HISTORY = os.path.expanduser("~/plant-monitor/data/history.json")
+# Failed analyses are queued here so nothing is lost when the model is busy.
+# Each draft is its own folder: draft.json, photos/, sensor.csv.
+PENDING_DIR = os.path.expanduser("~/plant-monitor/data/pending")
 
 # Photos are downscaled before upload: keeps quality for visual analysis while
 # cutting payload ~5x and input tokens ~3.5x (images are tokenized by area).
@@ -430,6 +433,7 @@ class GrowGUI:
         self._current_view = None
         self._sidebar_grow_items = {}
         self._sidebar_tl_items = {}
+        self._sidebar_pending_items = {}
         self._active_grow = None
 
         self._build_ui()
@@ -504,6 +508,34 @@ class GrowGUI:
                   bg=BG_CARD, fg=FG, font=("Segoe UI", 8),
                   bd=0, padx=8, pady=3, cursor="hand2").pack(side="left", padx=(6, 0))
 
+        # --- Pending analyses (failed/busy-model entries) ---
+        tk.Label(self.sidebar, text=" PENDING", bg=SIDEBAR_BG, fg=FG_DIM,
+                 font=("Segoe UI", 9, "bold"), anchor="w").pack(fill="x", pady=(10, 2))
+        pending_frame = tk.Frame(self.sidebar, bg=SIDEBAR_BG)
+        pending_frame.pack(fill="x", padx=8)
+        pending_scroll = ttk.Scrollbar(pending_frame, orient="vertical")
+        self.sidebar_pending_list = tk.Listbox(
+            pending_frame, bg=BG_INPUT, fg=FG, selectbackground="#1f3a5f",
+            selectforeground="white", font=("Segoe UI", 8), relief="flat",
+            activestyle="none", height=3, bd=0, highlightthickness=0,
+            selectborderwidth=0, yscrollcommand=pending_scroll.set,
+        )
+        pending_scroll.config(command=self.sidebar_pending_list.yview)
+        pending_scroll.pack(side="right", fill="y")
+        self.sidebar_pending_list.pack(side="left", fill="x", expand=True)
+        self.sidebar_pending_list.bind("<Double-1>", self._retry_pending)
+        pend_btns = tk.Frame(self.sidebar, bg=SIDEBAR_BG)
+        pend_btns.pack(fill="x", padx=8, pady=(3, 0))
+        tk.Button(pend_btns, text="Retry", command=self._retry_pending,
+                  bg="#238636", fg="white", font=("Segoe UI", 8),
+                  bd=0, padx=6, pady=2, cursor="hand2").pack(side="left")
+        tk.Button(pend_btns, text="Edit", command=self._edit_pending,
+                  bg=BG_CARD, fg=FG, font=("Segoe UI", 8),
+                  bd=0, padx=6, pady=2, cursor="hand2").pack(side="left", padx=(5, 0))
+        tk.Button(pend_btns, text="Delete", command=self._delete_pending,
+                  bg=BG_CARD, fg=FG, font=("Segoe UI", 8),
+                  bd=0, padx=6, pady=2, cursor="hand2").pack(side="left", padx=(5, 0))
+
         # --- Separator ---
         tk.Frame(self.sidebar, bg=BORDER, height=1).pack(fill="x", padx=10, pady=10)
 
@@ -566,6 +598,7 @@ class GrowGUI:
     def _refresh_all(self):
         self._refresh_history()
         self._refresh_sidebar_grows()
+        self._refresh_sidebar_pending()
         self._refresh_sidebar_tl()
         self._tl_refresh_grows()
 
@@ -924,7 +957,164 @@ class GrowGUI:
             self.tl_folder_var.set(local_dir)
             self._tl_load_folder()
 
-    def _show_entry_form(self, grow_num=None, plant_name=None, new_grow=False):
+    # ----------------------------------------------------------- Pending entries
+    def _load_drafts(self):
+        drafts = []
+        try:
+            names = os.listdir(PENDING_DIR)
+        except OSError:
+            return drafts
+        for name in names:
+            path = os.path.join(PENDING_DIR, name, "draft.json")
+            try:
+                with open(path) as f:
+                    draft = json.load(f)
+                draft["id"] = name
+                drafts.append(draft)
+            except (OSError, ValueError, TypeError):
+                continue
+        return sorted(drafts, key=lambda d: d.get("created", ""), reverse=True)
+
+    def _refresh_sidebar_pending(self):
+        drafts = self._load_drafts()
+        if not hasattr(self, "sidebar_pending_list"):
+            return
+        self.sidebar_pending_list.delete(0, "end")
+        self._sidebar_pending_items = {}
+        for i, d in enumerate(drafts):
+            plant = f"{d.get('plant_name', '?')} #{d.get('grow_num', '?')}".strip()
+            date = (d.get("date_observed") or "")[:10]
+            flag = "! " if d.get("error") else ""
+            self.sidebar_pending_list.insert("end", f" {flag}{plant}  {date}")
+            self._sidebar_pending_items[i] = d
+
+    def _selected_pending(self):
+        sel = self.sidebar_pending_list.curselection()
+        if not sel and self.sidebar_pending_list.size() == 1:
+            # Convenience: Retry right after a failure, before anything is
+            # clicked in the list.
+            self.sidebar_pending_list.selection_set(0)
+            sel = (0,)
+        if not sel:
+            return None
+        return self._sidebar_pending_items.get(sel[0])
+
+    def _delete_draft(self, draft_id):
+        if not draft_id:
+            return
+        try:
+            shutil.rmtree(os.path.join(PENDING_DIR, os.path.basename(draft_id)))
+        except OSError:
+            pass
+        self._refresh_sidebar_pending()
+
+    def _collect_form_data(self, form, gn, model=None, draft_id=None):
+        """Snapshot the form on the UI thread so it can be saved/resend later."""
+        def date_of(widget):
+            value = widget.get().strip()
+            return "" if value in ("", "YYYY-MM-DD") else value
+        return {
+            "plant_name": form.plant_var.get().strip(),
+            "grow_num": str(gn) if gn else "",
+            "new_grow": bool(getattr(form, "new_grow", False)),
+            "model": model or form.model_var.get(),
+            "date_planted": date_of(form.date_planted),
+            "date_popped": date_of(form.date_popped),
+            "date_observed": date_of(form.date_observed),
+            "date_flipped": date_of(form.date_flipped),
+            "light_on": form.light_on.get().strip(),
+            "light_off": form.light_off.get().strip(),
+            "dli": form.dli_manual.get().strip(),
+            "photos": list(form.image_paths),
+            "csv_path": form.csv_path,
+            "nutrient_rows": [
+                {"name": r["name_var"].get().strip(), "strength": r["strength_var"].get().strip()}
+                for r in form.nutrient_rows
+            ],
+            "nutrient_litres": form.nutrient_litres.get().strip(),
+            "ph": form.ph_entry.get().strip(),
+            "ec": form.ec_entry.get().strip(),
+            "note": form.notes.get("1.0", "end").strip(),
+            "draft_id": draft_id or getattr(form, "draft_id", None) or "",
+        }
+
+    def _save_draft(self, data, error=""):
+        """Persist an analysis snapshot with copies of its photos and CSV."""
+        draft_id = data.get("draft_id") or datetime.now().strftime("%Y%m%d-%H%M%S-%f")
+        base = os.path.join(PENDING_DIR, os.path.basename(draft_id))
+        shutil.rmtree(base, ignore_errors=True)
+        photos_dir = os.path.join(base, "photos")
+        os.makedirs(photos_dir, exist_ok=True)
+        saved_photos = []
+        for i, p in enumerate(data.get("photos", [])):
+            if not p or not os.path.isfile(p):
+                continue
+            ext = os.path.splitext(p)[1].lower() or ".jpg"
+            dst = os.path.join(photos_dir, f"{i:02d}{ext}")
+            try:
+                shutil.copy2(p, dst)
+                saved_photos.append(dst)
+            except OSError:
+                pass
+        saved_csv = ""
+        csv_src = data.get("csv_path")
+        if csv_src and os.path.isfile(csv_src):
+            saved_csv = os.path.join(base, "sensor.csv")
+            try:
+                shutil.copy2(csv_src, saved_csv)
+            except OSError:
+                saved_csv = ""
+        record = {k: v for k, v in data.items() if k not in ("photos", "csv_path", "draft_id")}
+        record.update({
+            "id": os.path.basename(draft_id),
+            "created": datetime.now().isoformat(timespec="seconds"),
+            "photos": saved_photos,
+            "csv_path": saved_csv,
+            "error": error,
+        })
+        with open(os.path.join(base, "draft.json"), "w") as f:
+            json.dump(record, f, indent=2)
+        self._refresh_sidebar_pending()
+        return record["id"]
+
+    def _retry_pending(self, event=None):
+        draft = self._selected_pending()
+        if not draft:
+            messagebox.showinfo("Pending", "Select an entry in the PENDING list first.")
+            return
+        self._open_draft(draft, auto_analyze=True)
+
+    def _edit_pending(self, event=None):
+        draft = self._selected_pending()
+        if not draft:
+            messagebox.showinfo("Pending", "Select an entry in the PENDING list first.")
+            return
+        self._open_draft(draft, auto_analyze=False)
+
+    def _delete_pending(self):
+        draft = self._selected_pending()
+        if not draft:
+            messagebox.showinfo("Pending", "Select an entry in the PENDING list first.")
+            return
+        plant = f"{draft.get('plant_name', '?')} #{draft.get('grow_num', '?')}"
+        if messagebox.askyesno(
+            "Discard Pending Entry",
+            f"Discard the queued entry for {plant} ({draft.get('date_observed', '')[:10]})?\n"
+            "Its photos and CSV copy will be deleted too.",
+        ):
+            self._delete_draft(draft["id"])
+
+    def _open_draft(self, draft, auto_analyze=False):
+        self._show_entry_form(
+            grow_num=draft.get("grow_num"),
+            plant_name=draft.get("plant_name"),
+            new_grow=bool(draft.get("new_grow")),
+            draft=draft,
+            auto_analyze=auto_analyze,
+        )
+
+    def _show_entry_form(self, grow_num=None, plant_name=None, new_grow=False,
+                         draft=None, auto_analyze=False):
         self._clear_content()
         self._current_view = "entry_form"
         container = self.content_frame
@@ -941,11 +1131,20 @@ class GrowGUI:
 
         pad = {"padx": 6, "pady": 3}
 
-        form.image_paths = []
+        form.image_paths = list(draft.get("photos", [])) if draft else []
         form.csv_path = None
         form.csv_stats = None
         form.csv_fieldnames = None
         form.csv_raw_rows = None
+        if draft and draft.get("csv_path") and os.path.isfile(draft["csv_path"]):
+            try:
+                form.csv_stats, form.csv_fieldnames, form.csv_raw_rows = parse_csv(draft["csv_path"])
+                form.csv_path = draft["csv_path"]
+            except Exception:
+                pass
+        form.new_grow = bool(draft.get("new_grow")) if draft else bool(new_grow)
+        form.draft_id = draft.get("id") if draft else None
+        form.snapshot = None
         form.nutrient_rows = []
         form.thumb_photos = []
         form.thumb_items = []
@@ -954,7 +1153,9 @@ class GrowGUI:
         hdr = ttk.Frame(form)
         hdr.pack(fill="x", **pad)
         ttk.Button(hdr, text="< Back", command=self._show_log_view).pack(side="left")
-        if new_grow:
+        if draft:
+            hdr_text = f"  Retry Entry -- {plant_name or 'Grow'} #{grow_num}"
+        elif new_grow:
             hdr_text = f"  New Grow -- #{grow_num}" if grow_num else "  New Grow"
         elif grow_num:
             hdr_text = f"  New Entry -- {plant_name or 'Grow'} #{grow_num}"
@@ -971,7 +1172,7 @@ class GrowGUI:
         # An entry always belongs to the grow selected in the sidebar; only a
         # brand-new grow lets you type a plant name. The grow number is a
         # database-style id, assigned automatically and never edited by hand.
-        locked_grow = bool(grow_num and plant_name and not new_grow)
+        locked_grow = bool(grow_num and plant_name and not form.new_grow)
         if locked_grow:
             tk.Label(info, text=f" {plant_name} ", font=("Segoe UI", 9), bg=BG_INPUT, fg=FG,
                      padx=2, pady=1).pack(side="left", padx=(4, 4))
@@ -981,7 +1182,7 @@ class GrowGUI:
         form.grow_num_var = tk.StringVar(value=str(grow_num) if grow_num else "")
         tk.Label(info, text=f" {form.grow_num_var.get() or '-'} ", font=("Consolas", 9, "bold"),
                  bg=BG_INPUT, fg=FG, padx=2, pady=1).pack(side="left", padx=(2, 4))
-        if new_grow:
+        if form.new_grow:
             ttk.Label(info, text="(auto-numbered)", style="Sub.TLabel").pack(side="left", padx=(0, 8))
         ttk.Label(info, text="Planted:", font=("Segoe UI", 9, "bold")).pack(side="left")
         form.date_planted = tk.Entry(info, font=("Consolas", 9), width=10, bg=BG_INPUT, fg=FG, insertbackground=FG)
@@ -1013,7 +1214,30 @@ class GrowGUI:
         light_on = light_off = dli = notes = ph = ec = litres = ""
         gn = str(grow_num).strip() if grow_num else form.grow_num_var.get().strip()
         target = f"{plant_name.strip()} #{gn}".strip() if (plant_name and plant_name.strip() and gn) else ""
-        if target:
+        if draft:
+            # Restore exactly what was queued, not the grow's newest entry.
+            for key, widget in (
+                ("date_planted", form.date_planted), ("date_popped", form.date_popped),
+                ("date_observed", form.date_observed), ("date_flipped", form.date_flipped),
+                ("light_on", None), ("light_off", None), ("dli", None),
+            ):
+                value = draft.get(key, "")
+                if not value:
+                    continue
+                if widget is not None:
+                    widget.delete(0, "end")
+                    widget.insert(0, value)
+                elif key == "light_on":
+                    light_on = value
+                elif key == "light_off":
+                    light_off = value
+                elif key == "dli":
+                    dli = value
+            notes = draft.get("note", "")
+            ph = draft.get("ph", "")
+            ec = draft.get("ec", "")
+            litres = draft.get("nutrient_litres", "")
+        elif target:
             for e in reversed(entries):
                 raw = e.get("plant", "")
                 if raw == target:
@@ -1041,7 +1265,7 @@ class GrowGUI:
         model_row = ttk.Frame(form)
         model_row.pack(fill="x", **pad)
         ttk.Label(model_row, text="Model:", font=("Segoe UI", 9, "bold")).pack(side="left")
-        form.model_var = tk.StringVar(value="gemini-3.6-flash")
+        form.model_var = tk.StringVar(value=(draft or {}).get("model") or "gemini-3.6-flash")
         ttk.Combobox(model_row, textvariable=form.model_var, width=24, state="readonly",
             values=["gemini-3.6-flash", "gemini-3.7-flash", "gemini-3.1-flash-lite",
                     "gemini-3.5-flash", "gemini-flash-latest"]).pack(side="left", padx=(4, 12))
@@ -1161,6 +1385,8 @@ class GrowGUI:
         ttk.Button(cf, text="Clear", command=clear_csv).pack(side="left", padx=(4, 0))
         form.csv_label = ttk.Label(cf, text="No CSV selected", style="Sub.TLabel")
         form.csv_label.pack(side="left", padx=(8, 0))
+        if form.csv_path:
+            form.csv_label.config(text=f"{os.path.basename(form.csv_path)} ({len(form.csv_raw_rows or [])} rows)")
 
         # -- Lighting / DLI --
         ttk.Label(form, text="Lighting / DLI", style="Header.TLabel").pack(anchor="w", **pad)
@@ -1232,13 +1458,17 @@ class GrowGUI:
             form.ec_entry.insert(0, str(ec))
 
         existing_mix = []
-        if target:
+        if target and not draft:
             for e in reversed(entries):
                 if e.get("plant") == target:
                     existing_mix = e.get("nutrients", {}).get("mix", [])
                     break
-        for n in existing_mix:
-            add_nutrient_row(n.get("name", ""), str(n.get("strength_ml_per_l", "")) if n.get("strength_ml_per_l") else "")
+        if draft:
+            for n in draft.get("nutrient_rows", []):
+                add_nutrient_row(n.get("name", ""), str(n.get("strength", "")))
+        else:
+            for n in existing_mix:
+                add_nutrient_row(n.get("name", ""), str(n.get("strength_ml_per_l", "")) if n.get("strength_ml_per_l") else "")
 
         # -- Notes --
         ttk.Label(form, text="Notes", style="Header.TLabel").pack(anchor="w", **pad)
@@ -1260,7 +1490,18 @@ class GrowGUI:
             form.results.insert("1.0", text)
             form.results.config(state="disabled")
 
-        # -- Analyze button --
+        # -- Analyze / save-for-later buttons --
+        def save_for_later():
+            data = self._collect_form_data(form, gn)
+            form.draft_id = self._save_draft(data)
+            form.snapshot = data
+            messagebox.showinfo(
+                "Saved",
+                f"Entry saved to PENDING as {form.draft_id}.\n"
+                "Retry it from the sidebar when the model is available.",
+                parent=self.root,
+            )
+
         def do_analyze():
             if not form.plant_var.get().strip():
                 messagebox.showwarning("Missing Plant", "Enter a plant name first.")
@@ -1269,6 +1510,9 @@ class GrowGUI:
             if not api_key:
                 messagebox.showwarning("No API Key", "Set GEMINI_API_KEY environment variable.")
                 return
+            # Snapshot on the UI thread: the worker can't safely read widgets,
+            # and we need these values if the request fails and gets queued.
+            form.snapshot = self._collect_form_data(form, gn)
             analyze_btn.config(state="disabled", text="Analyzing...")
             threading.Thread(target=lambda: _run_in_thread(), daemon=True).start()
 
@@ -1476,11 +1720,26 @@ class GrowGUI:
                 except (TypeError, ValueError):
                     pass
 
+                if getattr(form, "draft_id", None):
+                    self._delete_draft(form.draft_id)
+                    form.draft_id = None
                 self.root.after(0, self._ui_callback(form, lambda: set_results(report)))
                 self.root.after(0, self._on_analysis_done)
             except Exception as e:
-                self.root.after(0, self._ui_callback(form, lambda: set_results(_friendly_ai_error(e))))
-                self.root.after(0, self._on_analysis_done)
+                # Python clears `e` when the except block exits, so copy the
+                # message before the deferred callback runs.
+                err_text = _friendly_ai_error(e)
+                def _queue_failure():
+                    err = err_text
+                    snapshot = dict(getattr(form, "snapshot", None) or {})
+                    snapshot["draft_id"] = getattr(form, "draft_id", None) or ""
+                    did = self._save_draft(snapshot, error=err)
+                    form.draft_id = did
+                    self.root.after(0, self._ui_callback(form, lambda: set_results(
+                        f"{err}\n\nSaved to PENDING as {did}.\n"
+                        "Retry it from the sidebar when the model is available.")))
+                    self._on_analysis_done()
+                self.root.after(0, _queue_failure)
 
         def _on_analysis_done():
             # The form may have been closed while the API call was in flight;
@@ -1492,12 +1751,22 @@ class GrowGUI:
                 except tk.TclError:
                     pass
             self._refresh_sidebar_grows()
+            self._refresh_sidebar_pending()
             self._refresh_sidebar_tl()
 
         self._on_analysis_done = _on_analysis_done
 
-        analyze_btn = ttk.Button(form, text="Analyze", style="Big.TButton", command=do_analyze)
-        analyze_btn.pack(pady=6)
+        btn_row = ttk.Frame(form)
+        btn_row.pack(pady=6)
+        analyze_btn = ttk.Button(btn_row, text="Analyze", style="Big.TButton", command=do_analyze)
+        analyze_btn.pack(side="left")
+        ttk.Button(btn_row, text="Save for Later", command=save_for_later).pack(side="left", padx=(8, 0))
+        if draft and draft.get("error"):
+            ttk.Label(form, text=f"Last error: {draft['error'].splitlines()[0]}",
+                      style="Sub.TLabel").pack(anchor="w", padx=6)
+
+        if auto_analyze and draft:
+            self.root.after(150, do_analyze)
 
     def _ui_callback(self, widget, fn):
         """Run a queued UI callback only while its widget still exists.
