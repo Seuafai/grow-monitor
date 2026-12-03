@@ -1265,13 +1265,15 @@ class GrowGUI:
         model_row = ttk.Frame(form)
         model_row.pack(fill="x", **pad)
         ttk.Label(model_row, text="Model:", font=("Segoe UI", 9, "bold")).pack(side="left")
-        form.model_var = tk.StringVar(value=(draft or {}).get("model") or "gemini-3.6-flash")
+        form.model_var = tk.StringVar(value=(draft or {}).get("model") or "gemini-flash-lite-latest")
+        # Ordered by probe result (Dec 4 2026): working models first, then others.
+        # The dropdown is editable, so you can type any model ID.
         model_values = [
-            "gemini-flash-latest",
             "gemini-flash-lite-latest",
+            "gemini-3.5-flash",
+            "gemini-flash-latest",
             "gemini-3.6-flash",
             "gemini-3.7-flash",
-            "gemini-3.5-flash",
             "gemini-3.1-flash-lite",
         ]
         # Keep any model already on this draft/form selectable.

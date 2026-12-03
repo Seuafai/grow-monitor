@@ -265,7 +265,7 @@ def analyze(image_paths, csv_path=None, note=None, history_path=DEFAULT_HISTORY)
 
     image_parts = load_images(image_paths) if image_paths else []
 
-    chat = client.chats.create(model="gemini-3.6-flash")
+    chat = client.chats.create(model="gemini-flash-lite-latest")
     response = chat.send_message(
         [types.Part.from_text(text="\n".join(prompt_parts))] + image_parts,
         config=types.GenerateContentConfig(
@@ -316,7 +316,7 @@ def chat(question, history_path=DEFAULT_HISTORY):
 
     prompt_parts.append(f"\nGrower question: {question}")
 
-    chat = client.chats.create(model="gemini-3.6-flash")
+    chat = client.chats.create(model="gemini-flash-lite-latest")
     response = chat.send_message(
         [types.Part.from_text(text="\n".join(prompt_parts))],
         config=types.GenerateContentConfig(temperature=0.2),
