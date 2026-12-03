@@ -1280,6 +1280,7 @@ class GrowGUI:
         current_model = form.model_var.get().strip()
         if current_model and current_model not in model_values:
             model_values.insert(0, current_model)
+        form.model_values = model_values
         ttk.Combobox(model_row, textvariable=form.model_var, width=24,
             values=model_values).pack(side="left", padx=(4, 12))
 
@@ -1676,10 +1677,45 @@ class GrowGUI:
                 if note:
                     prompt_parts.append(f"\nGrower note: {note}")
 
-                chat = client.chats.create(model=model_name)
-                response = _send_with_retry(chat, [
-                    types.Part.from_text(text="\n".join(prompt_parts))] + images)
+                # Try the selected model first, then fall back to others on
+                # transient/high-demand/quota errors so one busy model doesn't
+                # block the whole entry.
+                candidates = []
+                for m in [model_name] + list(getattr(form, "model_values", [])):
+                    m = (m or "").strip()
+                    if m and m not in candidates:
+                        candidates.append(m)
+                response = None
+                used_model = model_name
+                last_err = None
+                for idx, m in enumerate(candidates):
+                    try:
+                        self.root.after(0, self._ui_callback(form, lambda m=m: analyze_btn.config(
+                            state="disabled", text=f"Analyzing ({m})..." if len(m) <= 24 else "Analyzing...")))
+                    except Exception:
+                        pass
+                    try:
+                        chat = client.chats.create(model=m)
+                        response = _send_with_retry(chat, [
+                            types.Part.from_text(text="\n".join(prompt_parts))] + images,
+                            attempts=1, delay=2)
+                        used_model = m
+                        break
+                    except Exception as e:
+                        last_err = e
+                        msg = str(e).lower()
+                        fallback = _is_transient_ai_error(e) or "not found" in msg or "not supported" in msg
+                        if not fallback or idx == len(candidates) - 1:
+                            raise
+                        continue
+                if response is None:
+                    raise last_err or RuntimeError("No model response")
                 raw_text = response.text
+                if used_model != model_name:
+                    report_prefix = f"[Analyzed with fallback model: {used_model}]\n\n"
+                else:
+                    report_prefix = ""
+
                 try:
                     clean = raw_text.strip()
                     if clean.startswith("```"):
@@ -1701,10 +1737,10 @@ class GrowGUI:
                         report_lines.append("\nRecommendations:")
                         for r in recs:
                             report_lines.append(f"  - {r}")
-                    report = "\n".join(report_lines)
+                    report = report_prefix + "\n".join(report_lines)
                     analysis = parsed
                 except Exception:
-                    report = raw_text
+                    report = report_prefix + raw_text
                     analysis = {"raw_text": raw_text}
 
                 entry = {
