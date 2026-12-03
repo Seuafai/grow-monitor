@@ -1266,9 +1266,20 @@ class GrowGUI:
         model_row.pack(fill="x", **pad)
         ttk.Label(model_row, text="Model:", font=("Segoe UI", 9, "bold")).pack(side="left")
         form.model_var = tk.StringVar(value=(draft or {}).get("model") or "gemini-3.6-flash")
-        ttk.Combobox(model_row, textvariable=form.model_var, width=24, state="readonly",
-            values=["gemini-3.6-flash", "gemini-3.7-flash", "gemini-3.1-flash-lite",
-                    "gemini-3.5-flash", "gemini-flash-latest"]).pack(side="left", padx=(4, 12))
+        model_values = [
+            "gemini-flash-latest",
+            "gemini-flash-lite-latest",
+            "gemini-3.6-flash",
+            "gemini-3.7-flash",
+            "gemini-3.5-flash",
+            "gemini-3.1-flash-lite",
+        ]
+        # Keep any model already on this draft/form selectable.
+        current_model = form.model_var.get().strip()
+        if current_model and current_model not in model_values:
+            model_values.insert(0, current_model)
+        ttk.Combobox(model_row, textvariable=form.model_var, width=24,
+            values=model_values).pack(side="left", padx=(4, 12))
 
         # -- Photos --
         ttk.Label(form, text="Photos", style="Header.TLabel").pack(anchor="w", **pad)
