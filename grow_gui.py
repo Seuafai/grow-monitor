@@ -83,6 +83,8 @@ DEFAULT_HISTORY = os.path.expanduser("~/plant-monitor/data/history.json")
 # Failed analyses are queued here so nothing is lost when the model is busy.
 # Each draft is its own folder: draft.json, photos/, sensor.csv.
 PENDING_DIR = os.path.expanduser("~/plant-monitor/data/pending")
+# Stable copies of photos attached to saved history entries.
+ENTRY_PHOTOS_DIR = os.path.expanduser("~/plant-monitor/data/photos/entries")
 
 # Photos are downscaled before upload: keeps quality for visual analysis while
 # cutting payload ~5x and input tokens ~3.5x (images are tokenized by area).
@@ -1743,6 +1745,28 @@ class GrowGUI:
                     report = report_prefix + raw_text
                     analysis = {"raw_text": raw_text}
 
+                # Persist photos to a stable location. Draft photos live inside
+                # PENDING_DIR and are deleted after a successful retry, so copy
+                # them before the draft folder is removed.
+                saved_photo_paths = []
+                photo_store = os.path.join(ENTRY_PHOTOS_DIR, datetime.now().strftime("%Y%m%d-%H%M%S-%f"))
+                for src in (form.image_paths or []):
+                    if not src or not os.path.isfile(src):
+                        continue
+                    try:
+                        src_real = os.path.realpath(src)
+                        pending_real = os.path.realpath(PENDING_DIR)
+                        if src_real.startswith(pending_real + os.sep):
+                            os.makedirs(photo_store, exist_ok=True)
+                            ext = os.path.splitext(src)[1].lower() or ".jpg"
+                            dst = os.path.join(photo_store, f"{len(saved_photo_paths):02d}{ext}")
+                            shutil.copy2(src, dst)
+                            saved_photo_paths.append(dst)
+                        else:
+                            saved_photo_paths.append(src)
+                    except OSError:
+                        saved_photo_paths.append(src)
+
                 entry = {
                     "timestamp": datetime.now().isoformat(),
                     "observation_date": observation_date if observation_date else datetime.now().strftime("%Y-%m-%d"),
@@ -1751,8 +1775,8 @@ class GrowGUI:
                     "date_planted": date_planted if date_planted != "YYYY-MM-DD" else "",
                     "date_popped": date_popped if date_popped != "YYYY-MM-DD" else "",
                     "date_flipped": date_flipped if date_flipped != "YYYY-MM-DD" else "",
-                    "photo_paths": [os.path.basename(p) for p in form.image_paths],
-                    "photo_full_paths": list(form.image_paths),
+                    "photo_paths": [os.path.basename(p) for p in saved_photo_paths],
+                    "photo_full_paths": list(saved_photo_paths),
                     "csv_path": form.csv_path,
                     "csv_metrics": {k: {kk: vv for kk, vv in v.items() if kk != "values"} for k, v in (csv_metrics or {}).items()},
                     "lighting": lighting,
