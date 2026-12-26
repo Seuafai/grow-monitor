@@ -2071,14 +2071,24 @@ class GrowGUI:
             self._grow_tree_map[str(i)] = g
 
     def _timelapse_folder_names(self):
-        """Folders on disk are the source of truth for the timelapse list."""
+        """Folders on disk, plus expected folders for known grows."""
+        names = set()
         try:
-            names = [
-                d for d in os.listdir(self.timelapse_base)
-                if d != "(history)" and os.path.isdir(os.path.join(self.timelapse_base, d))
-            ]
+            for d in os.listdir(self.timelapse_base):
+                if d != "(history)" and os.path.isdir(os.path.join(self.timelapse_base, d)):
+                    names.add(d)
         except OSError:
-            return []
+            pass
+        # Show a timelapse slot for every named grow, even before photos exist.
+        for e in load_history(DEFAULT_HISTORY).get("analyses", []):
+            raw = (e.get("plant") or "").strip()
+            if not raw or " #" not in raw:
+                continue
+            plant, num = raw.rsplit(" #", 1)
+            plant = plant.strip()
+            num = num.strip()
+            if plant and num:
+                names.add(f"{plant.replace(' ', '_')}_{num}")
         return sorted(names, key=lambda n: n.lower())
 
     @staticmethod
@@ -2094,7 +2104,11 @@ class GrowGUI:
         self.sidebar_tl_list.delete(0, "end")
         self._sidebar_tl_items = {}
         for i, folder in enumerate(names):
-            self.sidebar_tl_list.insert("end", f" {self._timelapse_display_name(folder)}")
+            local_dir = os.path.join(self.timelapse_base, folder)
+            label = self._timelapse_display_name(folder)
+            if not os.path.isdir(local_dir):
+                label = f"{label} (new)"
+            self.sidebar_tl_list.insert("end", f" {label}")
             self._sidebar_tl_items[i] = folder
 
     # ----------------------------------------------------------- Plant names
