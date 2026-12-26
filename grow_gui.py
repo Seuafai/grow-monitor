@@ -735,9 +735,19 @@ class GrowGUI:
         var_end = tk.StringVar(value=str(cfg.get("end_time", "22:00")))
         tk.Entry(r_end, textvariable=var_end, width=8).pack(side="left")
 
+        r_dir = row("Save to grow:")
+        dir_options = self._timelapse_folder_names()
+        cur_dir = os.path.basename(str(cfg.get("directory", "")).rstrip("/")) or ""
+        if cur_dir and cur_dir not in dir_options:
+            dir_options = [cur_dir] + dir_options
+        var_dir = tk.StringVar(value=cur_dir)
+        ttk.Combobox(r_dir, textvariable=var_dir, width=28, values=dir_options).pack(side="left")
+
         tk.Label(body, text="Start/end use HH:MM 24h format. Photos only taken",
                  bg=BG_CARD, fg=FG_DIM, font=("Segoe UI", 7)).pack(anchor="w", pady=(8, 0))
         tk.Label(body, text="during light hours between those times.",
+                 bg=BG_CARD, fg=FG_DIM, font=("Segoe UI", 7)).pack(anchor="w")
+        tk.Label(body, text="Save to grow controls which timelapse folder the Pi writes to.",
                  bg=BG_CARD, fg=FG_DIM, font=("Segoe UI", 7)).pack(anchor="w")
 
         def on_save():
@@ -764,6 +774,9 @@ class GrowGUI:
             new_cfg["end_time"] = en
             new_cfg["width"] = w
             new_cfg["height"] = h
+            grow_dir = var_dir.get().strip()
+            if grow_dir:
+                new_cfg["directory"] = f"~/plant-monitor/data/photos/timelapse/{grow_dir}"
 
             status_label.config(text="Saving to Pi...")
             win.update_idletasks()
